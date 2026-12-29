@@ -146,5 +146,52 @@ If Attention is the group meeting where words talk to each other, the Feed-Forwa
 3. **Compress Back (`1536 -> 384`) & Dropout:**
    The second linear layer packs the 1,536 neuron outputs back down to 384 dimensions so it fits right back onto our main residual highway, followed by 10% dropout during training.
 
+---
+
+### 6. Final LayerNorm, Linear Head & Softmax
+
+#### What it does:
+After passing through all 6 Transformer blocks, every token is still represented as 384 internal numbers, which is not yet an actual word we can read. This final exit stage translates those 384 numbers back into a prediction over our entire 50,257-word vocabulary. First, a final LayerNorm stabilizes the numbers one last time. Next, the Final Linear layer scores every word in the vocabulary (how likely each word is to come next). Finally, Softmax turns those raw scores into clean percentages so the model can pick the next token.
+
+#### How it works:
+1. **Final Layer Normalization (`final_layer_norm`):**
+   Because the residual highway keeps adding outputs across all 6 Transformer blocks without normalizing the main stream itself, the numbers can drift in scale. One last `LayerNorm` cleans and balances the 384 numbers before making the final prediction.
+2. **Final Linear Layer (`384 -> 50,257`) & Weight Tying:**
+   Multiplies the 384 numbers against a matrix of shape `[50257, 384]` to produce 50,257 raw scores called **logits** (one score for every token in the vocabulary). Instead of creating a brand-new 19.3M-parameter matrix, we reuse the exact same matrix as the input token embedding (`self.final_linear.weight = self.embedding.wte`). This is called **Weight Tying** — it cuts our model down from ~49.3M to **~30.04M parameters** and keeps input and output word representations aligned.
+3. **Picking the Last Position (`logits[:, -1, :]`):**
+   The linear head outputs scores for every position in the prompt, but when generating the next word we only care about what comes after the *last* token (`-1`).
+4. **Softmax & Sampling:**
+   Raw logits can be negative or very large. `torch.softmax` converts those 50,257 scores into clean probabilities between `0` and `1` that add up to `1.0` (100%). Then `torch.multinomial` rolls a weighted die using those probabilities to pick the next token ID (words with higher probability have a higher chance of being chosen).
+
+---
+
+### 7. The Complete GPT Pipeline (All Layers Together)
+
+#### What it does:
+This is where every individual component from `src/` connects into one complete language model (`transformer.py` and `gpt.py`). Inside a single `TransformerBlock`, Attention and MLP are wired together with residual connections (`x = x + ...`). Then `GPT` stacks 6 of these blocks sequentially — the output of Block 1 becomes the input to Block 2, and so on — sandwiched between the Embedding layer at the start and the Final LayerNorm + Linear + Softmax at the end.
+
+#### How it works:
+1. **Inside One Transformer Block (`transformer.py`):**
+   Each block runs two sub-steps with **Residual Connections** (skip highways):
+   - `x = x + self.attn(self.ln_1(x))`
+   - `x = x + self.mlp(self.ln_2(x))`
+   Adding the original `x` back keeps a clean main highway for information and gradients so deep layers can learn without losing earlier signal.
+2. **Stacking `N = 6` Blocks Sequentially (`gpt.py`):**
+   `nn.ModuleList` holds 6 separate `TransformerBlock`s (each with its own weights). Early blocks pick up simpler local patterns like grammar, while deeper blocks refine broader sentence context — all while keeping the tensor shape `[Batch, Seq_Len, 384]`.
+3. **End-to-End Generation Loop (Text In -> Text Out):**
+   ```
+   Input Prompt
+     -> Tokenization (text to token IDs)
+     -> Embedding + Position Embedding          [1, T, 384]
+     -> Transformer Block 1 -> 2 -> ... -> 6    [1, T, 384]
+     -> Final LayerNorm                         [1, T, 384]
+     -> Final Linear Head (logits)              [1, T, 50257]
+     -> Last Token + Softmax (probabilities)    [1, 50257]
+     -> Sample Next Token & Append to Sequence
+     -> Repeat until done -> Detokenize back to English!
+   ```
+   Because GPT is **autoregressive**, it predicts one token at a time, appends that new token to the sequence (cropping to the last `256` tokens if it exceeds `block_size`), and feeds the updated sequence back through the entire model until it reaches `max_new_tokens`.
+
+
 
 
