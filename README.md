@@ -151,34 +151,34 @@ If Attention is the group meeting where words talk to each other, the Feed-Forwa
 ### 6. Final LayerNorm, Linear Head & Softmax
 
 #### What it does:
-After passing through all 6 Transformer blocks, every token is still represented as 384 internal numbers, which is not yet an actual word we can read. This final exit stage translates those 384 numbers back into a prediction over our entire 50,257-word vocabulary. First, a final LayerNorm stabilizes the numbers one last time. Next, the Final Linear layer scores every word in the vocabulary (how likely each word is to come next). Finally, Softmax turns those raw scores into clean percentages so the model can pick the next token.
+After all 6 Transformer blocks finish running, each token is still just a list of 384 numbers. We cannot read those numbers as English yet. This final stage turns those 384 numbers into a score for every word in our 50,257-word vocabulary, then converts the scores into probabilities so the model can pick the next token.
 
 #### How it works:
 1. **Final Layer Normalization (`final_layer_norm`):**
-   Because the residual highway keeps adding outputs across all 6 Transformer blocks without normalizing the main stream itself, the numbers can drift in scale. One last `LayerNorm` cleans and balances the 384 numbers before making the final prediction.
+   Across all 6 blocks, we keep adding outputs back onto the main residual stream without normalizing the main stream itself, so the numbers can drift out of range. One last `LayerNorm` brings those 384 numbers back to a stable scale before the final linear layer.
 2. **Final Linear Layer (`384 -> 50,257`) & Weight Tying:**
-   Multiplies the 384 numbers against a matrix of shape `[50257, 384]` to produce 50,257 raw scores called **logits** (one score for every token in the vocabulary). Instead of creating a brand-new 19.3M-parameter matrix, we reuse the exact same matrix as the input token embedding (`self.final_linear.weight = self.embedding.wte`). This is called **Weight Tying** — it cuts our model down from ~49.3M to **~30.04M parameters** and keeps input and output word representations aligned.
-3. **Picking the Last Position (`logits[:, -1, :]`):**
-   The linear head outputs scores for every position in the prompt, but when generating the next word we only care about what comes after the *last* token (`-1`).
+   This layer multiplies the 384 numbers by a `[50257, 384]` matrix to get 50,257 raw scores (called logits), one for each token in the vocabulary. Instead of creating a separate 19.3M-parameter matrix, we reuse the input token embedding table (`self.final_linear.weight = self.embedding.wte`). Sharing this matrix is called weight tying and keeps the model at around 30.04M parameters instead of 49.3M.
+3. **Taking the Last Position (`logits[:, -1, :]`):**
+   The linear layer produces scores for every position in the prompt, but to predict the next token we only need the scores from the last position (`-1`).
 4. **Softmax & Sampling:**
-   Raw logits can be negative or very large. `torch.softmax` converts those 50,257 scores into clean probabilities between `0` and `1` that add up to `1.0` (100%). Then `torch.multinomial` rolls a weighted die using those probabilities to pick the next token ID (words with higher probability have a higher chance of being chosen).
+   Raw logits can be negative or large, so `torch.softmax` converts all 50,257 scores into probabilities between 0 and 1 that add up to 1.0. Then `torch.multinomial` picks one token ID based on those probabilities, where higher probability words are more likely to be picked.
 
 ---
 
 ### 7. The Complete GPT Pipeline (All Layers Together)
 
 #### What it does:
-This is where every individual component from `src/` connects into one complete language model (`transformer.py` and `gpt.py`). Inside a single `TransformerBlock`, Attention and MLP are wired together with residual connections (`x = x + ...`). Then `GPT` stacks 6 of these blocks sequentially — the output of Block 1 becomes the input to Block 2, and so on — sandwiched between the Embedding layer at the start and the Final LayerNorm + Linear + Softmax at the end.
+This puts every piece from `src/` together into one full model (`transformer.py` and `gpt.py`). Inside `TransformerBlock`, Attention and MLP are connected with residual additions (`x = x + ...`). Then `GPT` stacks 6 of these blocks one after another, so the output of block 1 goes into block 2, block 2 goes into block 3, and so on, between the embedding layer at the start and the final LayerNorm, Linear, and Softmax at the end.
 
 #### How it works:
 1. **Inside One Transformer Block (`transformer.py`):**
-   Each block runs two sub-steps with **Residual Connections** (skip highways):
+   Each block does two steps with residual connections:
    - `x = x + self.attn(self.ln_1(x))`
    - `x = x + self.mlp(self.ln_2(x))`
-   Adding the original `x` back keeps a clean main highway for information and gradients so deep layers can learn without losing earlier signal.
-2. **Stacking `N = 6` Blocks Sequentially (`gpt.py`):**
-   `nn.ModuleList` holds 6 separate `TransformerBlock`s (each with its own weights). Early blocks pick up simpler local patterns like grammar, while deeper blocks refine broader sentence context — all while keeping the tensor shape `[Batch, Seq_Len, 384]`.
-3. **End-to-End Generation Loop (Text In -> Text Out):**
+   Adding the original `x` back keeps earlier information intact and helps gradients flow cleanly through deep layers during training.
+2. **Stacking 6 Blocks (`gpt.py`):**
+   `nn.ModuleList` holds 6 separate `TransformerBlock` instances, each with its own weights. The tensor keeps the same shape `[Batch, Seq_Len, 384]` as it passes through all 6 blocks in sequence.
+3. **Generation Loop (Text In -> Text Out):**
    ```
    Input Prompt
      -> Tokenization (text to token IDs)
@@ -187,10 +187,36 @@ This is where every individual component from `src/` connects into one complete 
      -> Final LayerNorm                         [1, T, 384]
      -> Final Linear Head (logits)              [1, T, 50257]
      -> Last Token + Softmax (probabilities)    [1, 50257]
-     -> Sample Next Token & Append to Sequence
-     -> Repeat until done -> Detokenize back to English!
+     -> Pick Next Token & Append to Sequence
+     -> Repeat until done -> Detokenize back to text
    ```
-   Because GPT is **autoregressive**, it predicts one token at a time, appends that new token to the sequence (cropping to the last `256` tokens if it exceeds `block_size`), and feeds the updated sequence back through the entire model until it reaches `max_new_tokens`.
+   GPT generates one token at a time. After picking a new token, it appends it to the end of the sequence (keeping only the last 256 tokens if the sequence gets longer than `block_size`) and runs the whole sequence through the model again until it reaches `max_new_tokens`.
+
+---
+
+### 8. Pre-Training (`train.py`)
+
+#### What it does:
+Before training, all 30.04M weights in the model (token and position embeddings, attention Q/K/V and output layers, MLP layers, and LayerNorm parameters) are random numbers, so the model only prints random words. Pre-training teaches the model English by having it predict the next token on real text over and over. After each batch, we measure how wrong the predictions were (loss), calculate how each weight affected that error (backpropagation), and update all 30.04M weights with AdamW. When training finishes, we save the trained weights to `gpt_weights.pt`.
+
+#### How it works:
+1. **Preparing the Data (`data/pretrain_train.bin`):**
+   We took four clean English datasets (TinyStories V2, FineWeb-Edu, Cosmopedia v2, and Simple English Wikipedia, totaling about 792M tokens) and tokenized all of them ahead of time into a single binary file of `uint16` token IDs. This way, training can slice random chunks immediately instead of re-tokenizing raw text every step.
+2. **Making Input and Target Batches (`get_batch`):**
+   In each step, we pick 16 random chunks of 256 tokens from the dataset. To get the targets, we take the same chunk shifted one token to the right:
+   - `inputs`:  `["The", "dog", "chased", "the"]`
+   - `targets`: `["dog", "chased", "the", "ball"]`
+   When the model sees `"The"`, the expected next token is `"dog"`. When it sees `"The dog"`, the expected next token is `"chased"`. Because causal attention hides future tokens, every position in the 256-token window is trained at the same time.
+3. **Forward Pass and Loss (`F.cross_entropy`):**
+   The batch of `inputs` runs through the whole model (Embeddings, all 6 Transformer blocks, Final LayerNorm, and Final Linear) to output 50,257 raw scores for every token position. `F.cross_entropy` compares those scores against the real `targets` and returns one error number called loss. With random weights, loss starts around `10.8` and drops as the model gets better at predicting the right next words.
+4. **Updating All Weights (`loss.backward()` and `AdamW`):**
+   - `optimizer.zero_grad()` clears gradients from the previous step.
+   - `loss.backward()` runs backpropagation from the loss all the way back to the embeddings, computing gradients for every trainable weight in the model (embeddings, attention Q/K/V/out projections, MLP layers, and LayerNorm).
+   - `clip_grad_norm_(..., 1.0)` caps large gradient spikes so training stays stable.
+   - `optimizer.step()` updates all 30.04M weights using those gradients.
+5. **Training Run Result:**
+   Training for 10,000 steps (about 163.8M tokens seen) in `bfloat16` on an RTX 3070 brought the training loss down from `10.88` to `2.31` (validation loss `2.71`), with the final weights saved to `gpt_weights.pt`.
+
 
 
 
